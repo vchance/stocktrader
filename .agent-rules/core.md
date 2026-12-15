@@ -1,6 +1,6 @@
-# Shared agent standard — core v0.1.33
+# Shared agent standard — core v0.1.34
 
-Policy id: `agent-rules/policy/core.md`  ·  Version: 0.1.33  ·  Digest: computed by scripts/pin.py
+Policy id: `agent-rules/policy/core.md`  ·  Version: 0.1.34  ·  Digest: computed by scripts/pin.py
 Applies to every repository whose `AGENTS.md` declares `policy: agent-rules/core@0.1.x`.
 The repository's `AGENTS.md` overlay and `PROFILE.md` add to this file. Composition rules are in §5.
 
@@ -94,7 +94,7 @@ authority.
   that component's full suite before it merges, in a run dispatched on its branch (`playbooks/lifecycle.md` › Verify; the
   recording session's reading that "Smoke only" answered what a normal PR runs, owner question open). **Merge lane:** the push to the default branch carries its
   PR's result on an identical tree, or else runs the smoke-tier selection for the pushed commits (below); it runs nothing
-  beyond the smoke tier and no full-run gate. **Weekly full run:** every job on the default branch's head about once a week, when
+  beyond the smoke tier, unless its profile adds checks (below), and no full-run gate (the "unless" since 0.1.34). **Weekly full run:** every job on the default branch's head about once a week, when
   the branch moved: the integration lane below. **Release lane:** every job on the released revision, built from nothing
   (§4). **Stated safeguard reduction (these rules govern GxP products):** the tests outside the smoke sets no longer run
   before a change merges, nor at its merge. A defect only they would catch can sit on the default branch for up to about a
@@ -103,7 +103,8 @@ authority.
   release needs a full run on the released revision (§4). A repository may run more on a PR, or run a job more often
   (daily, after merge), when its profile says so; that adds checks and needs no owner decision (the recording session's
   reading: the chosen option says "everything else weekly and at release", owner question open). A repository keeps its
-  existing lanes (which run more, not less) until its pinned `merge.sh` enforces the block below (the follow-up, stage 2);
+  existing lanes (which run more, not less) until its pinned `merge.sh` enforces the block below (since 0.1.34, once the
+  profile names the weekly workflow, below);
   then, in one CI PR, it moves to smoke-tier PRs and the weekly run together and fills in its smoke sets and `Budgets`
   (D13), never one without the other and never before that `merge.sh` (proposed in 0.1.33, owner question open).
   **A failed weekly run blocks merges** ("Block at once", offered as "The merge gate refuses other merges as soon as the
@@ -122,16 +123,53 @@ authority.
   block's exact start, its exemptions, its end and the flake handling are proposed in 0.1.33, owner question open; an
   exemption for the fix PR was part of a different option, "Issue, then block (Recommended)", which the owner did not
   choose, and the chosen option's "one flaky test stops the whole repo until someone looks" is read here as allowing the
-  one re-run of the flake rule). **Not enforced by any
-  tool yet:** neither `merge.sh` nor any check reads the weekly run in 0.1.33. The block is built in a follow-up from the
-  sketch `docs/2026-12-14-ci-lanes-sketch.md`, after the security and technical-design reviews pass it (§4); until then
-  the merging agent reads the latest executed full run before each merge and refuses to merge while the block holds, with
-  the same exemptions (a fix or revert PR naming the failed run, an owner lift, an emergency) (proposed in 0.1.33, owner
-  question open), and nothing mechanical stops a merge that skips that step. **The state cannot be read** when the run list
+  one re-run of the flake rule). **Enforced by `merge.sh` since 0.1.34** (built from the sketch
+  `docs/2026-12-14-ci-lanes-sketch.md`, part A, after its security and technical-design reviews passed in agent-rules PR
+  #53). `merge.sh <n>` and `merge.sh --check <n>` read the weekly workflow from the `Weekly full run` row of `PROFILE.md ›
+  Lanes` **at the base branch tip**, where it is named once as `` `.github/workflows/<file>` ``, so a PR can neither drop nor
+  rename it. **With no such row the block does nothing:** it prints `note: no weekly full run in PROFILE.md › Lanes; no
+  block checked`, makes no API call and refuses nothing; the row is what a repository adds in its CI PR (above) to turn the
+  block on. With the row, `merge.sh` reads that workflow's completed `schedule` and `workflow_dispatch` runs on the default
+  branch through the caller's own `gh` login (GET requests only; every attempt of a re-run counted on its own; the runs on
+  the current default head looked up however old), decides as above, and prints `flake: weekly run <url> passed on <url>;
+  record it in the tally (D2)` when a same-revision pass ends the block. Its readings of "decides as above" (proposed in
+  0.1.34): a pass ends the block only when every product job that failed or timed out in the failed run ran to success in
+  it (a pass whose selection skipped the failing job proves nothing about it; a failed job absent from a later pass that
+  skipped no product job, because it was renamed or removed, counts as cleared), and only when some product job succeeded (a
+  success with none is a skip run); a same-revision pass is the single re-run only when no failed run on that revision
+  started before the failed run (fail, fail, pass stays blocked: the second failure was the re-run). While the block holds it refuses, naming the failed
+  run, unless the PR body has exactly one line `- Fixes weekly run: <url of the failed run>`, exactly one line
+  `- Owner lift: <https:// link>`, or the tier `emergency`; it then posts `weekly run <url> failed; merged as its fix (core
+  D2)`, `… merged on an owner lift: <<link>> (core D2)` (the link in angle brackets) or `… merged as an emergency (core D2)` as a PR comment before merging
+  (no comment, no merge, as for Carry); `--check` prints the same lines and posts nothing. `merge.sh` checks only the form of
+  these lines: whether the PR fixes the run or reverts its cause, and whether the link says the owner lifted the block, is
+  the code reviewer's check (R4, R8). A row naming no workflow, two workflows, or two such rows make the state unreadable
+  (below). `check.py` (the `policy-drift` check) fails such a row and a row naming a workflow file that does not exist, and
+  **warns** when a workflow other than the policy workflows runs on a schedule while the profile has no row (a warning, not
+  the failure the sketch proposed, because every repository that has not yet made its CI PR keeps scheduled lanes and no row
+  until then, and failing it would fail their re-pins; proposed in 0.1.34, owner question open). Since `merge.sh` reads the
+  named workflow's whole history, a workflow that already runs on a schedule (an hourly lane kept until the CI PR) brings its
+  latest executed result with it: if that run failed, the block holds from the first merge after the row lands. **Remaining
+  risks:** the web merge button and rulesets do not see the block (as for D9 placement); and a person with Actions write
+  access can delete the failed run (`gh run delete`, or the REST API's delete), after which `merge.sh` no longer sees it.
+  Whether to add deny rules for run deletion to the `.claude/settings.json` that `pin.py` writes is an open owner question
+  (0.1.34); a deny rule is a prefix pattern, a reminder for an agent and no boundary (`templates/merge-guard.md`). A merge that does not go through `merge.sh` takes
+  the manual check instead: the merging agent reads the latest executed weekly run before the merge and refuses while the
+  block holds, with the same exemptions (`playbooks/testing-and-ci.md` › item 7) (proposed in 0.1.33, owner question open).
+  **The state cannot be read** when the run list
   cannot be fetched, or when no executed run started within the last 9 days and none ran on the current head (a run whose
   jobs were all skipped for lack of placement, D9, or a skip run is not executed); the merge is then refused with a message
   naming the cause and any placement-skipped runs it passed over, except an owner lift or an emergency, which proceeds with a
-  PR comment saying so (fail closed; proposed in 0.1.33, owner question open).
+  PR comment saying so (fail closed; proposed in 0.1.33, owner question open). For `merge.sh` the state also cannot be read
+  when a `gh` or `git` call fails, returns something other than JSON or takes over 30 seconds, or the run list passes 1,000
+  entries before the failed run and everything after it are read (the sketch's limits; an Actions API outage therefore stops
+  merges, the sketch's stated cost). When no failed run is among the entries read, `merge.sh` stops reading early only when
+  the newest executed pass skipped no product job and, in each of the two run lists (scheduled, dispatched) not yet read to
+  its end, the oldest run read ran on a different revision that is an ancestor of the pass's: every unread run of that list
+  is older, so it ran on an ancestor too, and that full pass ends any block it holds. This assumes the default branch is
+  never force-pushed (R3), so older runs ran on older commits of it; otherwise reading goes on, and the cap is reached only
+  when 1,000 entries are read without such a pass (proposed in 0.1.34); the comment then reads `weekly run state unknown (<cause>); merged on an owner lift:
+  <link> (core D2)` or `… merged as an emergency (core D2)`.
   **Selection:** which components a PR or push checks follows `PROFILE.md › Check selection`. **The CI workflow enforces
   the selection, not the agent's judgment** (since 0.1.17): a first `changes` job maps the PR's changed paths (against the
   merge base) to the components in `Check selection`, and each product job runs only when one of its components changed

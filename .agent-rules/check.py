@@ -201,9 +201,33 @@ def workflow_errors(text, public=False):
                 if f'RUNS_ON_{cls}__' not in blk: out.append((at, f'`ci-result` must fail when the {cls} placement is missing (a required class): read `RUNS_ON_{cls}__` for the triggering person in that job (playbooks/testing-and-ci.md)'))
     return out, keys
 
+# core D2 › Four lanes (0.1.34): merge.sh reads the weekly workflow from the `Weekly full run` row of PROFILE.md › Lanes at the
+# base branch tip. A row it cannot read refuses every merge, so the row's form is checked here; a scheduled workflow with no row
+# is a warning, not a failure, while repositories still run their pre-0.1.33 lanes (proposed in 0.1.34).
+WEEKLY_ROW = re.compile(r'^\|[ \t*_`]*weekly full run', re.I)
+WEEKLY_FILE = re.compile(r'`\.github/workflows/([A-Za-z0-9._-]+\.ya?ml)`')
+SCHEDULE = re.compile(r'''^(?:on:.*\bschedule\b|[ \t]+(?:-[ \t]+)?["']?schedule["']?[ \t]*(?::|$))''', re.M)  # [ \t] not \s: linear
+POLICY_WORKFLOWS = ('policy-drift.yml', 'policy-drift.yaml', 'pr-evidence.yml', 'pr-evidence.yaml')
+def weekly_findings(prof, workflows=None):
+    """([errors], [warnings]) for the `Weekly full run` row (core D2, merge.sh's weekly-run block, 0.1.34). `workflows` maps
+    file name to text for the repository's `.github/workflows`, or is None when no directory was given."""
+    m = re.search(r'^## Lanes\b[^\n]*\n(.*?)(?=^## |\Z)', prof, re.M | re.S)
+    rows = [l for l in (m.group(1) if m else '').splitlines() if WEEKLY_ROW.match(l)]
+    errs, warns = [], []
+    if len(rows) > 1: errs.append(f'PROFILE.md › Lanes has {len(rows)} `Weekly full run` rows; merge.sh reads exactly one (core D2)')
+    for r in rows[:1]:
+        files = sorted(set(WEEKLY_FILE.findall(r)))
+        if len(files) != 1: errs.append('PROFILE.md › Lanes: the `Weekly full run` row must name its workflow exactly once as `.github/workflows/<file>` in backticks: merge.sh reads it there, and refuses every merge when it cannot (core D2)')
+        elif workflows is not None and files[0] not in workflows: errs.append(f'PROFILE.md › Lanes: the `Weekly full run` row names `.github/workflows/{files[0]}`, which does not exist (core D2)')
+    if not rows and workflows:
+        sched = sorted(f for f, t in workflows.items() if f not in POLICY_WORKFLOWS and SCHEDULE.search(re.split(r'^jobs:', t, maxsplit=1, flags=re.M)[0]))
+        if sched: warns.append('PROFILE.md › Lanes has no `Weekly full run` row, so merge.sh checks no weekly-run block (core D2), while ' + ', '.join(f'`{f}`' for f in sched)
+                               + ' runs on a schedule. A repository moving to smoke-tier PRs adds the row in that same CI PR; until then this is a warning (proposed in 0.1.34)')
+    return errs, warns
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument('--core', required=True); ap.add_argument('--agents', required=True); ap.add_argument('--profile'); ap.add_argument('--workflows', help='directory of GitHub workflows to lint for D9 runner classes')
-    a = ap.parse_args(); errs = []; public = False
+    a = ap.parse_args(); errs = []; warns = []; public = False
     core = rd(a.core); agents = rd(a.agents)
     digest = hashlib.sha256(core.encode()).hexdigest()[:12]
     if re.search(r'(?<!\$)\{\{\s*[A-Za-z0-9_]+\s*\}\}', core): errs.append('.agent-rules/core.md: unresolved placeholder in the materialized core (re-run pin.py)')
@@ -226,6 +250,11 @@ def main():
         for sec in ('Components', 'Check selection', 'Lanes', 'Review triggers', 'Merge authority', 'Release and operations', 'Cleanup'):
             if not re.search(rf'^## {re.escape(sec)}\b', prof, re.M): errs.append(f'PROFILE.md: missing section "## {sec}"')
         if re.search(r'(?<!\$)\{\{', prof): errs.append('PROFILE.md: template placeholders remain')  # `${{ … }}` expressions are allowed, like in the core
+        wfs = None
+        if a.workflows and os.path.isdir(a.workflows):
+            wfs = {f: rd(os.path.join(a.workflows, f), errors='replace') for f in os.listdir(a.workflows)
+                   if f.endswith(('.yml', '.yaml')) and os.path.isfile(os.path.join(a.workflows, f))}
+        we, ww = weekly_findings(prof, wfs); errs += we; warns += ww
     for ag, pb in (('pr-reviewer', 'code-review'), ('design-ux-reviewer', 'ux-review'), ('compliance-reviewer', 'compliance')):
         f = os.path.join(os.path.dirname(a.agents) or '.', '.claude', 'agents', ag + '.md')
         if os.path.exists(f) and 'agent-rules adapter' in rd(f) and not os.path.exists(os.path.join(os.path.dirname(a.core), 'playbooks', pb + '.md')):
@@ -238,6 +267,7 @@ def main():
                 out, keys = workflow_errors(rd(fp, errors='replace'), public=public); allkeys |= keys
                 for i, msg in out: errs.append(f'{a.workflows}/{f}:{i}: {msg}')
         if len(allkeys) > 1: errs.append(f'{a.workflows}: workflows mix `github.triggering_actor` and `github.actor_id` keys; D9 makes that one repository-wide choice (PROFILE `CI runners` row)')
+    for w in warns: print(f'::warning::{w}')
     for e in errs: print(f'::error::{e}')
     sys.exit(1 if errs else 0)
 

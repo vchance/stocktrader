@@ -231,10 +231,14 @@ workflow, not the agent, decides what runs, from the same table the profile publ
      merged after the failed head; a pass on the failed revision itself is the single flake re-run (§ Flakes). While it
      holds, only a PR that fixes the failure or reverts its cause merges, naming the failed run in its body, and an
      emergency (proposed in 0.1.33, as are the other details in core D2; the owner chose "Block at once", and the fix-PR
-     exemption was offered only with "Issue, then block (Recommended)", which was not chosen). **No tool enforces this in
-     0.1.33:** `merge.sh` does not read the lane until the follow-up built from `docs/2026-12-14-ci-lanes-sketch.md`, and a
-     repository moves to smoke-tier PRs only once it does (core D2). Until then (also proposed in 0.1.33, owner question
-     open), before each merge the merger reads the latest executed covering run (the step above, or
+     exemption was offered only with "Issue, then block (Recommended)", which was not chosen). **`merge.sh` enforces it since
+     0.1.34** (core D2), from the `Weekly full run` row of `PROFILE.md › Lanes` at the base branch tip, which names the
+     workflow once as `` `.github/workflows/<file>` ``; with no row it prints a note and checks nothing, so the row goes in
+     with the CI PR that moves the repository to smoke-tier PRs (core D2), and the weekly workflow is dispatched once on the
+     default branch right after that PR merges (with no executed run within 9 days or on the head, the next merge is refused).
+     A fix or revert PR carries exactly one line `- Fixes weekly run: https://github.com/<owner>/<repo>/actions/runs/<id>`
+     naming the failed run; `merge.sh --check <n>` shows the decision without merging or posting. A merge outside
+     `merge.sh` (also proposed in 0.1.33, owner question open) takes the manual check: before it the merger reads the latest executed covering run (the step above, or
      `gh run list --workflow <file> --branch <default> --status completed --limit 100 --json databaseId,event,headSha,conclusion,startedAt`,
      keeping `schedule` and `workflow_dispatch` runs that executed jobs), records it in the PR as
      `- Weekly run: <run url>, <conclusion>`, and **refuses to merge** while the block holds, or when no executed run

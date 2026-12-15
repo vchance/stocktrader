@@ -6,7 +6,9 @@
 # state exactly one tier (R2), carry the recorded verdict in every row of "## Reviews" (R4; no owner acceptance step, owner
 # decision 2026-11-01) and reference the head SHA. Since core 0.1.30 a row reviewed at an earlier revision X counts for the head H
 # when this script proves the PR's own change in that review's scope is the same at X and at H (D5 › Carry); it records the carry
-# as a PR comment ("carried from X", R5), never as a new review.
+# as a PR comment ("carried from X", R5), never as a new review. Since core 0.1.34 it also enforces the weekly-run block (D2 › Four
+# lanes) when PROFILE.md › Lanes at the base branch tip has a `Weekly full run` row (WEEKLY_PY in agent-rules scripts/pin.py);
+# without that row the block prints one note and does nothing else.
 set -eu
 # 0.1.30: `--check` is a dry run of the Reviews gate that merges and posts nothing; any other argument refuses, so a misplaced
 # or misspelled `--check` never merges.
@@ -20,7 +22,7 @@ done
 # The program and the body go to temporary files first: a here-document inside $( ) trips some shells' parsers, and the body
 # is untrusted text that stays out of the environment. The program runs from the top of the work tree.
 run_carry() {
-  prog=$(mktemp "${TMPDIR:-/tmp}/agent-rules-carry.XXXXXX"); bodyf=$(mktemp "${TMPDIR:-/tmp}/agent-rules-body.XXXXXX"); trap 'rm -f "$prog" "$bodyf"' EXIT
+  prog=$(mktemp "${TMPDIR:-/tmp}/agent-rules-carry.XXXXXX"); bodyf=$(mktemp "${TMPDIR:-/tmp}/agent-rules-body.XXXXXX"); trap cleanup EXIT
   [ -n "$prog" ] && [ -n "$bodyf" ] || { carry="not mergeable: cannot create temporary files"; return 1; }
   cat >"$prog" <<'AGENT_RULES_CARRY' || { carry="not mergeable: cannot write the carry program"; rm -f "$prog" "$bodyf"; return 1; }
 # Review rows and verdict carry-forward (core R4, D5; since 0.1.30). Run by merge.sh from the top of the work tree:
@@ -253,6 +255,329 @@ AGENT_RULES_CARRY
     *) carry="not mergeable: the carry check did not finish (no 'carry-check:' line)"; return 1;; esac
   carry=$(printf '%s\n' "$carry" | sed '$d')
 }
+cleanup() { rm -f "${prog:-}" "${bodyf:-}" "${wprog:-}" "${wbodyf:-}" "${wmsgf:-}"; }
+# core D2 › Four lanes (0.1.34): the weekly-run block (WEEKLY_PY in agent-rules scripts/pin.py). Sets $weekly (the lines to
+# print) and $weekly_msg (the record to post before merging, empty when there is none); returns 1 when the merge is refused.
+run_weekly() {
+  weekly_msg=""
+  wprog=$(mktemp "${TMPDIR:-/tmp}/agent-rules-weekly.XXXXXX"); wbodyf=$(mktemp "${TMPDIR:-/tmp}/agent-rules-wbody.XXXXXX"); wmsgf=$(mktemp "${TMPDIR:-/tmp}/agent-rules-wmsg.XXXXXX"); trap cleanup EXIT
+  [ -n "$wprog" ] && [ -n "$wbodyf" ] && [ -n "$wmsgf" ] || { weekly="not mergeable: cannot create temporary files"; cleanup; return 1; }
+  cat >"$wprog" <<'AGENT_RULES_WEEKLY' || { weekly="not mergeable: cannot write the weekly-block program"; cleanup; return 1; }
+# The weekly-run merge block (core D2 › Four lanes; since 0.1.34; built from docs/2026-12-14-ci-lanes-sketch.md, part A).
+# Run by merge.sh from the top of the work tree: argv = base-branch tip SHA, a file holding the PR body, a file to write the
+# record (the PR comment merge.sh posts before merging) to. With no `Weekly full run` row in PROFILE.md › Lanes at the base
+# tip it prints one note and stops: no API call, no refusal. Otherwise it reads the executed scheduled and dispatched runs of
+# the workflow that row names on the default branch (GET only, the caller's own gh login) and decides: clear, blocked
+# (refused unless exempt) or unknown (refused unless an owner lift or an emergency). Its last line is
+# `weekly-block: off|clear|exempt|refused`; merge.sh refuses without it. Nothing here posts, merges or edits anything.
+import datetime, json, os, re, subprocess, sys
+
+TIMEOUT = 30          # seconds, every gh and git call
+CAP = 1000            # run entries (attempts count one each) read before the state is unknown
+WINDOW_DAYS = 9       # the 7-day gate, the daily cadence and a day's margin
+GATE_JOBS = {"changes", "ci-result", "policy-drift", "pr-evidence"}  # not product jobs
+EVENTS = ("schedule", "workflow_dispatch")
+SHA = re.compile(r"[0-9a-f]{40}\Z")
+ENV = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+       and k != "GIT_CONFIG_PARAMETERS"}
+ENV["GIT_TERMINAL_PROMPT"] = "0"
+FETCH = ["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", "fetch", "-q", "origin"]
+
+class Unknown(Exception): pass
+
+def run(cmd, what):
+    try: r = subprocess.run(cmd, capture_output=True, timeout=TIMEOUT, env=ENV)
+    except subprocess.TimeoutExpired: raise Unknown(f"{what} took over {TIMEOUT} s")
+    except OSError as e: raise Unknown(f"{what} could not start ({e.__class__.__name__})")
+    if r.returncode: raise Unknown(f"{what} failed (exit {r.returncode})")
+    return r.stdout.decode(errors="replace")
+
+def api(path):
+    what = "gh api " + path.split("?")[0]
+    out = run(["gh", "api", "-X", "GET", path], what)
+    try: return json.loads(out)
+    except ValueError: raise Unknown(what + " returned non-JSON")
+
+def git_rc(*a):
+    try: return subprocess.run(["git", *a], capture_output=True, timeout=TIMEOUT, env=ENV).returncode
+    except subprocess.TimeoutExpired: raise Unknown(f"git {a[0]} took over {TIMEOUT} s")
+
+def have(sha): return git_rc("cat-file", "-e", sha + "^{commit}") == 0
+
+def ensure(sha):
+    if not have(sha): run(FETCH + [sha], f"git fetch {sha[:7]}")
+    if not have(sha): raise Unknown(f"commit {sha[:7]} is not in this clone after a fetch")
+
+_anc = {}
+def ancestor(a, b):
+    if (a, b) not in _anc:
+        ensure(a); ensure(b)
+        rc = git_rc("merge-base", "--is-ancestor", a, b)
+        if rc not in (0, 1): raise Unknown(f"git merge-base failed (exit {rc})")
+        _anc[(a, b)] = rc == 0
+    return _anc[(a, b)]
+
+def profile_at(base):
+    if git_rc("rev-parse", "--verify", "--quiet", base + "^{commit}") != 0: raise Unknown(f"the base tip {base[:7]} is not in this clone")
+    try: r = subprocess.run(["git", "show", f"{base}:PROFILE.md"], capture_output=True, timeout=TIMEOUT, env=ENV)
+    except subprocess.TimeoutExpired: raise Unknown(f"git show took over {TIMEOUT} s")
+    return r.stdout.decode(errors="replace").replace("\r", "") if r.returncode == 0 else ""
+
+def weekly_rows(text):
+    m = re.search(r"^## Lanes\b[^\n]*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    return [l for l in (m.group(1) if m else "").splitlines() if re.match(r"\|[ \t*_`]*weekly full run", l, re.I)]
+
+def when(s):
+    try: return datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except (TypeError, ValueError): raise Unknown("a run has no readable start time")
+
+class Entry:
+    """One attempt of one run."""
+    def __init__(s, w, r, latest):
+        s.id, s.attempt, s.sha, s.conclusion = r.get("id"), r.get("run_attempt") or 1, r.get("head_sha"), r.get("conclusion")
+        if not isinstance(s.id, int) or not isinstance(s.attempt, int) or not SHA.match(str(s.sha)) or not isinstance(s.conclusion, str):
+            raise Unknown("the runs API returned a run it could not read")
+        s.started = when(r.get("run_started_at") or r.get("created_at")); s.created = when(r.get("created_at"))
+        s.url = f"https://github.com/{w.repo}/actions/runs/{s.id}" + (f"/attempts/{s.attempt}" if latest > 1 else "")
+        s.w, s._kind, s._jobs = w, None, None
+    def key(s): return (s.started, s.id, s.attempt)
+    def jobs(s):
+        """[(name, conclusion)] of this attempt's jobs."""
+        if s._jobs is None:
+            jobs, page = [], 0
+            while True:
+                page += 1
+                if page > 10: raise Unknown(f"run {s.id} lists more than 1000 jobs")
+                d = s.w.api(f"repos/{s.w.repo}/actions/runs/{s.id}/attempts/{s.attempt}/jobs?per_page=100&page={page}")
+                got = d.get("jobs") if isinstance(d, dict) else None
+                if not isinstance(got, list): raise Unknown("the jobs API returned an unexpected document")
+                jobs += [(str(j.get("name", "")), str(j.get("conclusion"))) for j in got if isinstance(j, dict)]
+                if len(got) < 100 or len(jobs) >= int(d.get("total_count") or 0): break
+            s._jobs = jobs
+        return s._jobs
+    def failed_jobs(s): return {n for n, c in s.jobs() if n not in GATE_JOBS and c in ("failure", "timed_out")}
+    def kind(s):
+        """fail, pass (a product job succeeded), skip (no product job succeeded: all skipped, or nothing but gate jobs ran),
+        placement (every job skipped: no placement, D9) or dropped (a cancelled run with no failed or timed-out job)."""
+        if s._kind: return s._kind
+        if s.conclusion not in ("success", "cancelled"): s._kind = "fail"; return s._kind
+        jobs = s.jobs()
+        if s.conclusion == "cancelled": s._kind = "fail" if any(c in ("failure", "timed_out") for _, c in jobs) else "dropped"
+        elif all(c == "skipped" for _, c in jobs): s._kind = "placement"
+        elif not any(c == "success" for n, c in jobs if n not in GATE_JOBS): s._kind = "skip"
+        else: s._kind = "pass"
+        return s._kind
+    def full(s): return not any(c == "skipped" for n, c in s.jobs() if n not in GATE_JOBS)
+    def clears(s, F):
+        """An executed pass that also ran to success every product job that failed or timed out in F (a pass whose
+        selection skipped the failing job proves nothing about it). A failed job absent from a full run (no product job
+        skipped: the job was renamed or removed) counts as cleared."""
+        if s.kind() != "pass": return False
+        names, ok, full = {n for n, _ in s.jobs()}, {n for n, c in s.jobs() if c == "success"}, s.full()
+        return all(j in ok if j in names else full for j in F.failed_jobs())
+    def kept(s): return s.kind() in ("fail", "pass")
+
+class Weekly:
+    def __init__(w, repo, default, wf):
+        w.repo, w.default, w.wf, w.entries, w.seen, w.count = repo, default, wf, {}, set(), 0
+    def api(w, path): return api(path)
+    def query(w, event, extra=""):
+        return (f"repos/{w.repo}/actions/workflows/{w.wf}/runs?branch={w.default}&event={event}&status=completed{extra}")
+    def add(w, r):
+        if not isinstance(r, dict) or r.get("event") not in EVENTS or r.get("head_branch") != w.default or r.get("status") != "completed": return
+        if r.get("id") in w.seen: return
+        w.seen.add(r.get("id"))
+        latest = r.get("run_attempt") or 1
+        if not isinstance(latest, int) or latest < 1 or latest > 100: raise Unknown("the runs API returned a run it could not read")
+        objs = [w.api(f"repos/{w.repo}/actions/runs/{r.get('id')}/attempts/{n}") for n in range(1, latest)] + [r]
+        for o in objs:
+            if not isinstance(o, dict): raise Unknown("the attempts API returned an unexpected document")
+            o = dict(o, id=r.get("id")); e = Entry(w, o, latest); w.entries[(e.id, e.attempt)] = e
+            w.count += 1
+            if w.count >= CAP: raise Unknown(f"the {CAP}-entry cap was reached")
+    def page(w, q, n):
+        d = w.api(f"{q}&per_page=100&page={n}")
+        runs = d.get("workflow_runs") if isinstance(d, dict) else None
+        if not isinstance(runs, list): raise Unknown("the runs API returned an unexpected document")
+        for r in runs: w.add(r)
+        return runs
+    def all_pages(w, q):
+        n = 0
+        while True:
+            n += 1
+            if len(w.page(q, n)) < 100: return
+    def newest_first(w): return sorted(w.entries.values(), key=Entry.key, reverse=True)
+
+def covered_below(w, streams):
+    """May reading stop with no failure found? Only when the newest executed pass is a full run (it skipped no product
+    job, so it ran whatever failed before) and, for EVERY stream not yet read to its end, the oldest run read in that
+    stream ran on a different revision that is an ancestor of the pass's: each unread run of that stream is older still,
+    so (the default branch never being force-pushed, R3) it ran on an ancestor too, and the pass ends any block it holds."""
+    P = next((e for e in w.newest_first() if e.conclusion == "success" and e.kind() == "pass"), None)
+    if P is None or not P.full(): return False
+    for st in streams:
+        if st["done"]: continue
+        if st["oldest_sha"] is None or st["oldest_sha"] == P.sha or not ancestor(st["oldest_sha"], P.sha): return False
+    return True
+
+def find_failure(w):
+    for e in w.newest_first():
+        if e.conclusion == "success": continue
+        if e.kind() == "fail": return e
+    return None
+
+def decide(w, head):
+    """('clear', note lines) or ('blocked', F, lines). Raises Unknown."""
+    for ev in EVENTS: w.all_pages(w.query(ev, f"&head_sha={head}"))  # a quiet branch's covering run, however old
+    streams = {ev: {"q": w.query(ev), "n": 0, "done": False, "oldest": None, "oldest_sha": None} for ev in EVENTS}
+    def more(s):
+        s["n"] += 1; runs = w.page(s["q"], s["n"])
+        if len(runs) < 100: s["done"] = True
+        for r in runs:
+            if isinstance(r, dict) and r.get("created_at"):
+                c = when(r.get("created_at"))
+                if s["oldest"] is None or c < s["oldest"]:
+                    s["oldest"] = c; s["oldest_sha"] = r.get("head_sha") if SHA.match(str(r.get("head_sha"))) else None
+    for s in streams.values(): more(s)
+    covered = False
+    while True:  # read until the newest failure and everything created after it is read (or the lists end)
+        F = find_failure(w)
+        todo = [s for s in streams.values() if not s["done"] and (F is None or s["oldest"] is None or s["oldest"] >= F.created)]
+        if not todo: break
+        if F is None and covered_below(w, streams.values()):
+            # No failure among the entries read, and the newest executed pass strictly contains the revision of the oldest
+            # entry read: any older failure ran on an ancestor of that revision (the default branch is never force-pushed,
+            # so older runs ran on older commits of it), and that pass ends its block. Stop instead of paging on to the cap.
+            covered = True; break
+        for s in todo: more(s)
+    now = datetime.datetime.now(datetime.timezone.utc); since = now - datetime.timedelta(days=WINDOW_DAYS)
+    latest, placement = None, []
+    for e in w.newest_first():
+        if e.started < since and e.sha != head: continue
+        k = e.kind()
+        if k in ("fail", "pass"): latest = e; break
+        if k == "placement": placement.append(e.url)
+    if latest is None:
+        raise Unknown(f"no executed weekly run since {since.date().isoformat()}", placement)
+    if F is None: return "clear", [f"block: clear (latest executed weekly run {latest.url}: {latest.conclusion})"
+                                   + ("; older runs are on revisions a later pass contains" if covered else "")]
+    newer = [e for e in reversed(w.newest_first()) if e.key() > F.key() and e.conclusion == "success"]
+    for s in newer:
+        if s.sha != F.sha and ancestor(F.sha, s.sha) and s.clears(F):
+            return "clear", [f"block: clear (weekly run {F.url} failed on {F.sha[:7]}; {s.url} passed on {s.sha[:7]}, which contains later merges)"]
+    same = [s for s in newer if s.sha == F.sha and s.clears(F)]
+    if same:
+        for ev in EVENTS: w.all_pages(w.query(ev, f"&head_sha={F.sha}"))  # every earlier run on that revision
+        # The flake rule allows one re-run: a failure on this revision before F means F, or a pass after an earlier
+        # failure, already was that re-run (fail, fail, pass and fail, pass, fail, pass both stay blocked).
+        used = any(e.key() < F.key() and e.sha == F.sha and e.conclusion != "success" and e.kind() == "fail" for e in w.newest_first())
+        if not used:
+            s = same[0]
+            return "clear", [f"flake: weekly run {F.url} passed on {s.url}; record it in the tally (D2)",
+                             f"block: clear (the first same-revision pass after the failure on {F.sha[:7]})"]
+    return "blocked", F, [f"block: weekly run {F.url} ended '{F.conclusion}' on {F.sha[:7]}"
+                          + ("; a pass on the same revision does not end it: an earlier failure on that revision used the flake rule's single re-run (core D2)" if same else "")
+                          + ("; failed or timed-out job(s) " + ", ".join(sorted(F.failed_jobs())[:10]) + " must pass in the clearing run" if F.conclusion != "startup_failure" and F.failed_jobs() else "")]
+
+URL = r"https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+"
+
+def exemption(body, repo, F, unknown):
+    """(message, None) when the PR is exempt, else (None, reasons)."""
+    lines = [l.rstrip() for l in body.split("\n")]
+    fix = [l for l in lines if l.startswith("- Fixes weekly run:")]
+    lift = [l for l in lines if l.startswith("- Owner lift:")]
+    tiers = re.findall(r"^- Tier: (low|standard|high|emergency)[ \t]*$", body, re.M)
+    why, head = [], (f"weekly run state unknown ({unknown})" if unknown else f"weekly run {F.url} failed")
+    if unknown and fix: why.append("the '- Fixes weekly run:' line is ignored while the weekly run state cannot be read: only an owner lift or an emergency merges then")
+    if not unknown and fix:
+        m = re.fullmatch(r"- Fixes weekly run: https://github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/actions/runs/(\d+)", fix[0])
+        if len(fix) != 1: why.append(f"the PR body has {len(fix)} '- Fixes weekly run:' lines; exactly one is accepted")
+        elif not m or m.group(1).lower() != repo.lower() or int(m.group(2)) != F.id:
+            why.append(f"the '- Fixes weekly run:' line does not name the failed run: it must read '- Fixes weekly run: https://github.com/{repo}/actions/runs/{F.id}'")
+        else: return f"{head}; merged as its fix (core D2)", None
+    if lift:
+        m = re.fullmatch(r"- Owner lift: (" + URL + ")", lift[0])
+        if len(lift) != 1: why.append(f"the PR body has {len(lift)} '- Owner lift:' lines; exactly one is accepted")
+        elif not m: why.append("the '- Owner lift:' line must be '- Owner lift: <https:// link to where the owner said so>'")
+        else: return f"{head}; merged on an owner lift: <{m.group(1)}> (core D2)", None
+    if tiers == ["emergency"]: return f"{head}; merged as an emergency (core D2)", None
+    return None, why
+
+def main(argv):
+    base, body_file, msg_file = argv[1], argv[2], argv[3]
+    with open(body_file, encoding="utf-8", errors="replace") as f: body = f.read().replace("\r", "")
+    F, unknown, placement, repo = None, None, None, "?"
+    try:
+        rows = weekly_rows(profile_at(base))
+        if not rows:
+            print("note: no weekly full run in PROFILE.md › Lanes; no block checked"); print("weekly-block: off"); return 0
+        if len(rows) > 1: raise Unknown(f"PROFILE.md › Lanes has {len(rows)} 'Weekly full run' rows at the base tip")
+        wfs = sorted(set(re.findall(r"`\.github/workflows/([A-Za-z0-9._-]+\.ya?ml)`", rows[0])))
+        if len(wfs) != 1: raise Unknown("the 'Weekly full run' row of PROFILE.md › Lanes at the base tip must name exactly one workflow as `.github/workflows/<file>`")
+        try: rv = json.loads(run(["gh", "repo", "view", "--json", "nameWithOwner,defaultBranchRef"], "gh repo view"))
+        except ValueError: raise Unknown("gh repo view returned non-JSON")
+        repo, default = rv.get("nameWithOwner"), (rv.get("defaultBranchRef") or {}).get("name")
+        if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", str(repo)) or not re.fullmatch(r"[A-Za-z0-9._/-]+", str(default)):
+            raise Unknown("gh repo view returned no usable repository or default branch")
+        run(FETCH + [f"refs/heads/{default}"], f"git fetch {default}")
+        head = run(["git", "rev-parse", "FETCH_HEAD"], "git rev-parse").strip()
+        if not SHA.match(head): raise Unknown("cannot read the default branch head")
+        print(f"weekly full run: `.github/workflows/{wfs[0]}` on {default} (PROFILE.md › Lanes at the base tip)")
+        res = decide(Weekly(repo, default, wfs[0]), head)
+        for l in res[-1]: print(l)
+        if res[0] == "clear": print("weekly-block: clear"); return 0
+        F = res[1]
+    except Unknown as e:
+        unknown = e.args[0]; placement = e.args[1] if len(e.args) > 1 else None
+        print(f"block: unknown ({unknown})")
+    msg, why = exemption(body, repo, F, unknown)
+    if msg:
+        with open(msg_file, "w", encoding="utf-8") as f: f.write(msg)
+        print(msg); print("weekly-block: exempt"); return 0
+    for l in why: print("note: " + l)
+    if placement is not None:
+        print(f"refused: {unknown} (core D2); placement-skipped runs passed over: " + (", ".join(placement) or "none"))
+        print("place the lane's operator (D9) and dispatch the weekly workflow, or merge on an owner lift ('- Owner lift: <link>') or as an emergency")
+    elif unknown:
+        print(f"refused: the weekly run state cannot be read: {unknown} (core D2, fail closed); only an owner lift ('- Owner lift: <link>') or an emergency merges now")
+    else:
+        print(f"refused: blocked by {F.url} on {F.sha} (core D2): only a PR naming it in one line '- Fixes weekly run: https://github.com/{repo}/actions/runs/{F.id}', an owner lift ('- Owner lift: <link>') or an emergency merges while it holds")
+    print("weekly-block: refused"); return 1
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+AGENT_RULES_WEEKLY
+  printf '%s\n' "$body" >"$wbodyf" || { weekly="not mergeable: cannot write the PR body"; cleanup; return 1; }
+  wrc=0; top=$(git rev-parse --show-toplevel) || { weekly="not mergeable: cannot find the top of the work tree"; cleanup; return 1; }
+  weekly=$(cd "$top" && python3 -I "$wprog" "$base_sha" "$wbodyf" "$wmsgf") || wrc=$?
+  weekly_msg=$(cat "$wmsgf" 2>/dev/null || true)
+  cleanup
+  # Fail closed: the program's last line states its decision; without it (an empty or cut-off program) nothing was decided.
+  wlast=$(printf '%s\n' "$weekly" | tail -n 1)
+  weekly=$(printf '%s\n' "$weekly" | sed '$d')
+  case "$wrc:$wlast" in
+    "0:weekly-block: off"|"0:weekly-block: clear") weekly_msg=""; return 0;;
+    "0:weekly-block: exempt") [ -n "$weekly_msg" ] || { weekly="$weekly
+not mergeable: the weekly-block exemption has no record to post"; return 1; }; return 0;;
+    "1:weekly-block: refused") weekly_msg=""; return 1;;
+    *) weekly="$weekly
+not mergeable: the weekly-block check did not finish (no decision line; core D2)"; weekly_msg=""; return 1;;
+  esac
+}
+# Post a record as a PR comment unless this account already posted exactly that text (no comment, no merge; R5).
+# $1 = the comment, $2 = what it records (for the messages).
+record() {
+  # A re-run posts no second copy, but only this account's own comment with exactly this text counts as the record: anyone
+  # else's comment, however worded, is ignored.
+  me=$(gh api user -q .login 2>/dev/null) || me=""
+  found=""
+  if printf '%s' "$me" | grep -qE '^[A-Za-z0-9-]+$'; then
+    mj=$(printf '%s' "$1" | python3 -I -c 'import json,sys; print(json.dumps(sys.stdin.read()))')
+    found=$(gh api --paginate "repos/{owner}/{repo}/issues/$n/comments" -q ".[] | select(.user.login == \"$me\" and .body == $mj) | \"recorded\"" 2>/dev/null) || found=""
+  fi
+  if [ -n "$found" ]; then echo "the $2: already recorded on PR $n by $me"
+  else gh pr comment "$n" --body "$1" >/dev/null || { echo "cannot record the $2 on PR $n"; exit 1; }; fi
+}
 sha=$(gh pr view "$n" --json headRefOid -q .headRefOid); [ -n "$sha" ] || { echo "cannot read the head SHA of PR $n"; exit 1; }
 # gh exits non-zero while a check is pending or failing but still prints the JSON: keep one document, never two (no `a || b` concatenation).
 checks=$(gh pr checks "$n" --json name,state,bucket 2>/dev/null) || true
@@ -279,7 +604,9 @@ if [ -n "$check" ]; then
   body=$(gh pr view "$n" --json body -q .body | tr -d '\r')
   if run_carry; then rc=0; else rc=1; fi
   [ -z "$carry" ] || printf '%s\n' "$carry"
-  if [ "$rc" = 0 ]; then echo "merge.sh --check: every Reviews row is ready for the head $sha or carried to it; nothing merged or posted"
+  if run_weekly; then :; else rc=1; fi
+  [ -z "$weekly" ] || printf '%s\n' "$weekly"
+  if [ "$rc" = 0 ]; then echo "merge.sh --check: every Reviews row is ready for the head $sha or carried to it, and the weekly-run block lets it merge; nothing merged or posted"
   else echo "merge.sh --check: refused for head $sha; nothing merged or posted"; fi
   exit "$rc"
 fi
@@ -309,22 +636,17 @@ body=$(gh pr view "$n" --json body -q .body | tr -d '\r')
 [ "$(printf '%s\n' "$body" | grep -cE '^- Tier: (low|standard|high|emergency)[[:space:]]*$')" = 1 ] || { echo "PR body must state exactly one tier (core R2)"; exit 1; }
 run_carry || { printf '%s\n' "$carry"; echo "every row of the PR body's '## Reviews' table must carry the verdict 'ready' for the head SHA $(printf '%s' "$sha" | cut -c1-7), or one merge.sh can carry to it (core R4, D5): finish the independent review first"; exit 1; }
 [ -z "$carry" ] || printf '%s\n' "$carry"
+# core D2 › Four lanes (0.1.34): the weekly-run block, decided before anything is posted.
+run_weekly || { printf '%s\n' "$weekly"; exit 1; }
+[ -z "$weekly" ] || printf '%s\n' "$weekly"
 printf '%s\n' "$body" | grep -q "$(printf '%s' "$sha" | cut -c1-7)" || { echo "PR body does not reference head $sha: update the evidence table"; exit 1; }
 [ "$(gh pr view "$n" --json headRefOid -q .headRefOid)" = "$sha" ] || { echo "head moved while checking; re-run"; exit 1; }
 [ "$(gh pr view "$n" --json baseRefName -q .baseRefName)" = "$base" ] || { echo "base branch changed while checking; re-run"; exit 1; }
 # R5: a carried verdict is recorded on the PR as carried, not as a review of the head; no record, no merge.
 case "$carry" in *"carried from"*)
-  msg=$(printf 'merge.sh (core D5): review verdicts carried to head %s, not re-reviewed:\n\n%s' "$sha" "$carry")
-  # A re-run posts no second copy, but only this account's own comment with exactly this text counts as the record: anyone
-  # else's comment, however worded, is ignored.
-  me=$(gh api user -q .login 2>/dev/null) || me=""
-  found=""
-  if printf '%s' "$me" | grep -qE '^[A-Za-z0-9-]+$'; then
-    mj=$(printf '%s' "$msg" | python3 -I -c 'import json,sys; print(json.dumps(sys.stdin.read()))')
-    found=$(gh api --paginate "repos/{owner}/{repo}/issues/$n/comments" -q ".[] | select(.user.login == \"$me\" and .body == $mj) | \"recorded\"" 2>/dev/null) || found=""
-  fi
-  if [ -n "$found" ]; then echo "the carried verdicts are already recorded on PR $n by $me"
-  else gh pr comment "$n" --body "$msg" >/dev/null || { echo "cannot record the carried verdicts on PR $n"; exit 1; }; fi;;
+  record "$(printf 'merge.sh (core D5): review verdicts carried to head %s, not re-reviewed:\n\n%s' "$sha" "$carry")" "carried verdicts";;
 esac
+# core D2 (0.1.34): a merge the weekly-run block lets through as an exemption is recorded on the PR first.
+[ -z "$weekly_msg" ] || record "$weekly_msg" "weekly-block exemption"
 # --match-head-commit closes the window between the comparison above and the merge (the merge fails if the head moved).
 exec gh pr merge "$n" --merge --match-head-commit "$sha"
