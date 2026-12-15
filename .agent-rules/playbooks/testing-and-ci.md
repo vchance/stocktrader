@@ -5,7 +5,8 @@
    Rust workspaces: `cargo test -p <crate>` for changed crates plus reverse dependents (`cargo tree -i`, or
    `cargo nextest` filtersets `rdeps(<crate>)`; the `determinator` crate automates path→package mapping).
    JS monorepos: `turbo run test --filter=...[origin/main]` or `nx affected`. C/C++: ctest labels or presets per component.
-2. Uncertain mapping → escalate to the component's full suite; say so in the PR.
+2. Uncertain mapping → escalate to every component it may reach (smoke tier on a PR since core 0.1.33, D2 › Four lanes;
+   the full suites run weekly and at release); say so in the PR.
 3. Docs-only (D6): doc checks only; the drift check for policy files (R9).
 
 ## Selection in the workflow (D2, since 0.1.17)
@@ -181,14 +182,16 @@ workflow, not the agent, decides what runs, from the same table the profile publ
    - Record the push run as `carried from <run>`; it is never "passed" in its own right (R5) and never release evidence
      (core §4). A rebase or a merge from a stale base changes the tree, so it simply runs.
    - The reviewer of any `.github/**` change checks what `ci-result` prints and when (item 5).
-7. **The integration lane: an hourly scheduled run with a 4-hour gate, only when the default branch moved** (owner
-   decision 2026-11-04; since 0.1.19 it replaces the full run on every push; since 0.1.23 it survives dropped scheduled runs).
-   - Trigger: `schedule: - cron: '23 * * * *'` (an off-hour minute: GitHub delays or drops scheduled runs most at the top
+7. **The integration lane: the weekly full run, a daily scheduled run with a 7-day gate, only when the default branch
+   moved** (core D2 › Four lanes, owner decision 2026-12-14, "Weekly + release"; it replaces the hourly run with a 4-hour
+   gate of the owner decision of 2026-11-04; since 0.1.19 it replaces the full run on every push; since 0.1.23 it survives
+   dropped scheduled runs).
+   - Trigger: `schedule: - cron: '23 5 * * *'` (an off-hour minute: GitHub delays or drops scheduled runs most at the top
      of the hour) on the default branch, plus `workflow_dispatch` to run it by hand. GitHub may delay or drop any scheduled
-     run, and turns schedules off in a public repository after 60 days without activity. A head is covered within about 5
-     hours however many runs are dropped; a run that decides to do nothing costs only the `changes` job, on the smallest
-     class (about 24 short jobs a day). A repository that keeps a 4-hourly cron instead states in its profile how it keeps
-     the cadence.
+     run, and turns schedules off in a public repository after 60 days without activity. A head is covered within about 8
+     days however many runs are dropped; a run that decides to do nothing costs only the `changes` job, on the smallest
+     class (one short job a day). A repository that keeps a weekly cron only states in its profile how it keeps the
+     cadence.
    - **Find the covering run.** The first step of the `changes` job finds the *covering run*: the latest scheduled or
      dispatched run of the same workflow on the default branch that executed its jobs (not a skip run). First look on the
      current head (`gh api "repos/$GITHUB_REPOSITORY/actions/workflows/<file>/runs?head_sha=<head>&status=completed&per_page=100"`):
@@ -197,7 +200,7 @@ workflow, not the agent, decides what runs, from the same table the profile publ
      start time among those whose product jobs did not all end `skipped`. A covering run there answers the success and
      failure cases below without a long scan, however quiet the branch has been. Otherwise page newest-first through at least 200 runs
      (`gh run list -R "$GITHUB_REPOSITORY" --workflow <file> --branch <default> --status completed --limit 200 --json databaseId,event,headSha,conclusion,startedAt,displayTitle`,
-     or more pages; an hourly lane makes about 24 runs a day)
+     or more pages)
      (keep `schedule` and `workflow_dispatch` events) and stop at the first run whose product jobs did not all end
      `skipped` (`gh run view <id> --json jobs`); a list with no covering run means run. (`run-name` cannot carry the
      decision: GitHub sets it before any job runs. The `changes` job may also print a `lane-decision` annotation to make
@@ -207,10 +210,10 @@ workflow, not the agent, decides what runs, from the same table the profile publ
        `ci-result` passes, and the log says "covered by run <id> on <sha>";
      - covering run on the current head with conclusion `failure`: run nothing and fail `ci-result` with "carrying the
        failure of run <id> on <sha>", so the failure stays the latest result until a merge moves the head;
-     - **the 4-hour gate:** the head has moved, the covering run *succeeded*, and it *started* less than 4 hours ago: run
+     - **the 7-day gate:** the head has moved, the covering run *succeeded*, and it *started* less than 7 days ago: run
        nothing and pass with "lane gate: covering run <id> started <time>" (not evidence of anything);
      - anything else (the head moved and the covering run failed, was `cancelled`, `timed_out` or `startup_failure`; it
-       started 4 or more hours ago; no covering run; an API error): set `all`, at once. The lane fails toward running, and
+       started 7 or more days ago; no covering run; an API error): set `all`, at once. The lane fails toward running, and
        a failure is never held back by the gate.
 
      A skip, gate or carried run is not evidence for the release gate (core §4): that needs a run that executed the jobs
@@ -220,11 +223,30 @@ workflow, not the agent, decides what runs, from the same table the profile publ
      or push a temporary branch at the candidate SHA and dispatch the workflow on it (`workflow_dispatch` takes a branch
      or tag, not a SHA, and runs every job), deleting the branch afterward (R10). Fix the mapping in the same follow-up PR
      as the code fix and say so: the miss is evidence that the selection was too narrow, never a reason to skip the run.
+     A failing test outside the smoke sets (since 0.1.33, most tests run only here) is bisected and fixed the same way; it
+     is not a selection miss, unless the smoke-set rule (core D2) says the test belonged in a smoke set.
+   - **A failed weekly run blocks merges** (core D2 › Four lanes, "Block at once"). The block starts when the latest
+     executed covering run ends in anything but success (failed, timed out, startup failure, any other conclusion, or
+     canceled with a failed or timed-out job) and ends when a later executed run passes on a head that contains a commit
+     merged after the failed head; a pass on the failed revision itself is the single flake re-run (§ Flakes). While it
+     holds, only a PR that fixes the failure or reverts its cause merges, naming the failed run in its body, and an
+     emergency (proposed in 0.1.33, as are the other details in core D2; the owner chose "Block at once", and the fix-PR
+     exemption was offered only with "Issue, then block (Recommended)", which was not chosen). **No tool enforces this in
+     0.1.33:** `merge.sh` does not read the lane until the follow-up built from `docs/2026-12-14-ci-lanes-sketch.md`, and a
+     repository moves to smoke-tier PRs only once it does (core D2). Until then (also proposed in 0.1.33, owner question
+     open), before each merge the merger reads the latest executed covering run (the step above, or
+     `gh run list --workflow <file> --branch <default> --status completed --limit 100 --json databaseId,event,headSha,conclusion,startedAt`,
+     keeping `schedule` and `workflow_dispatch` runs that executed jobs), records it in the PR as
+     `- Weekly run: <run url>, <conclusion>`, and **refuses to merge** while the block holds, or when no executed run
+     started within 9 days and none ran on the current head (placement-skipped and skip runs do not count; name them in the
+     refusal), except for a fix or revert PR naming the failed run, an owner lift (`- Owner lift: <link>`, verified by the
+     reviewer; core D2), or an emergency.
    - **Staleness check.** The agent checks at session start (and the policy-drift job may also) and warns when the default branch's newest
-     commit is more than about 8 hours newer than the head of the latest covering run. With the hourly scheduled run and gate this
+     commit is more than about 8 days newer than the head of the latest covering run (the 8 days are proposed in 0.1.33). With the daily scheduled run and gate this
      is the alarm that the backup did not work (schedules disabled, every scheduled run failing), not the main safeguard.
    - **Lanes a push can start** (core D2, since 0.1.26). A workflow with a `push:` trigger on the default branch that runs
-     a lane (a merge-time gate, "a full run when the last covering run is more than 4 hours old"; an audit; a device run)
+     a lane (a full run when the last covering run is more than 7 days old; an audit; a device run; since 0.1.33 the merge
+     itself starts no full-run gate)
      starts with the same `changes` job the PR workflow uses, applied to `"$BEFORE".."$AFTER"` as in item 2, and its lane
      jobs need it. When every pushed path is in the agent-policy set or `.github/**`, the job prints
      `lane: policy-only push <before>..<after>` and sets every output false; the lane's own gate (staleness, covering run)
@@ -240,7 +262,8 @@ workflow, not the agent, decides what runs, from the same table the profile publ
      queues.
    - **Deploys.** A deploy that gates on the commit's checks (Render's `checksPass`, a required-checks deploy rule) sees
      the push run, which runs the selected jobs and `ci-result`, not the full suite. A selection miss can therefore reach
-     production before the next covering run catches it (up to about 5 hours with the hourly run and gate); a carried push
+     production before the next covering run catches it (up to about 8 days with the daily run and 7-day gate, and since
+     0.1.33 a defect in anything outside the smoke sets); a carried push
      run executes no product job at all, so a deploy gated on it sees only its PR run's result. A
      repository that deploys says in its profile which it chose, as an owner decision: accept that exposure (the push
      run is its release gate), gate the deploy on the covering run (deploy from the scheduled run, or dispatch a full run
@@ -269,7 +292,9 @@ workflow, not the agent, decides what runs, from the same table the profile publ
   then `COPY --from=` missed; seen in historian, cause not established). Skip the image build when none of its inputs
   changed, comparing with the PR base, or on main with the last *successful* main run. Details for Ubicloud runners:
   `docs/adopting-ubicloud-runners.md` › Caching in the agent-rules repository (private; not copied into this repo).
-- Cancel superseded runs (`concurrency: {group: pr-${{ github.event.pull_request.number }}, cancel-in-progress: true}`).
+- Cancel superseded pull-request runs only (`concurrency: {group: pr-${{ github.event.pull_request.number }}, cancel-in-progress: true}`);
+  push, scheduled, dispatched and release runs complete (item 7). A push that merges an identical tree carries the PR's
+  result instead of re-running it (item 6).
 
 ## Batch fix pushes (guidance)
 - Every push to a PR is a full selected run. In a review round, fix every finding locally, run the repository's fast
@@ -290,17 +315,20 @@ workflow, not the agent, decides what runs, from the same table the profile publ
 
 ## Keeping the round trip short (guidance, since 0.1.32)
 The aim is minutes from push to merge for an ordinary change. A repository that cannot get there may record in its profile
-what its pull request time is and what holds it back. This is guidance and changes no D2, D9 or D11 duty. Moving a job out
-of a pull request's run **or out of the integration lane**, which D2 has run every job, is a stated safeguard reduction: it
-needs the owner's decision and is recorded in the profile with what it gives up (§ Selection in the workflow, item 8).
+what its pull request time is and what holds it back. This is guidance and changes no D2, D9, D11 or D13 duty. Since
+0.1.33 a pull request runs the smoke tier only (core D2 › Four lanes, an owner decision, with its safeguard reduction stated
+there). Taking a test out of a smoke set below core D2's minimum, or a job out of the weekly full run or the release lane,
+in which D2 runs every job, is a further stated safeguard reduction: it needs the owner's decision and is recorded in the
+profile with what it gives up (§ Selection in the workflow, item 8).
 - **Measure first.** Read the step times of the last few runs. In a compiled language the build usually costs more than the
   tests, and cutting tests then saves little. (historian, 2026-11-25: of a 33-minute test job, about 25 minutes compiled.)
-- **Three lanes.** On a pull request, the checks that answer "is this change wrong?": format, lint, the selected tests.
-  After merge, slower tests that still find real defects (a second platform, a long second pass). On a daily schedule,
-  work that mostly packages what was already compiled or changes with time: release and cross builds, container images,
-  artifact checks, size measures, advisories. A daily run is never a covering run or release evidence for a commit it did
-  not build; a PR whose review needs its evidence dispatches the workflow on its branch; and someone is named to read the
-  scheduled runs, since a failed or missing one blocks nothing.
+- **The lanes** (core D2 since 0.1.33). On a pull request, format, lint, the build and the smoke sets of the selected
+  components. On the merge, the carried result or the same smoke tier. Weekly, every job (the integration lane, item 7).
+  At release, every job from nothing. A repository may also run some jobs daily or after merge (release and cross builds,
+  container images, artifact checks, size measures, advisories, a second platform): that adds checks. A daily run is never a
+  covering run or release evidence for a commit it did not build; a PR whose review needs its evidence dispatches the
+  workflow on its branch; and someone is named to read the scheduled runs, since a failed daily run blocks nothing (only a
+  failed weekly full run blocks, core D2).
 - **Start warm, and check that it did.** Read the log for a cache hit; a miss on an ordinary PR is a defect. A cache a
   pull request saves is usually not visible to other pull requests, so a cache others read is one the default branch saved,
   under D11's guards. On a self-hosted runner that declares `CI_LOCAL_CACHE`, the place for what outlives a job is D11's
@@ -308,9 +336,16 @@ needs the owner's decision and is recorded in the profile with what it gives up 
   on a fast drive and never a small or memory-backed one (a runner's owner chooses where `CI_LOCAL_CACHE` points).
   **A residual risk under D9:** what one pull request's job leaves there the next job builds on, and a self-hosted pool is
   reachable by every writer of every repository it serves. D9's answer is a runner that is ephemeral or re-imaged between
-  jobs, which keeps no build directory, in a runner group restricted to selected private repositories. A repository that
-  keeps one on a runner that is neither records that in its profile, with the owner's decision, and keeps some lane that
-  builds from nothing.
+  jobs, which keeps no build directory, in a runner group restricted to selected private repositories. A private repository
+  with a slow cold build may run its PR and default-branch jobs warm on a runner that is neither, on the terms of core D9 ›
+  Warm builds, per repository (since 0.1.33): the `CI runners` row lists who can push; the weekly full run and the release
+  lane run on Ubicloud (owner decision 2026-12-14, "Ubicloud (Recommended)"), never on that runner, because a fresh build
+  folder there does not remove what earlier jobs left in its tools and settings; no deploy or published artifact comes from
+  it (proposed); fork pull-request workflows are off in every repository it serves; and the Ubicloud runs' evidence is the
+  run URL, revision, conclusion and test summary, copied into the release notes or release PR at release, since they
+  cannot reach the artifact store (D11; proposed). While Ubicloud is unavailable the repository stops warm builds: the
+  runner is wiped and every job runs on wiped or one-job runners (owner decision 2026-12-14, "Drop warm builds
+  (Recommended)").
 - **A bigger runner changes the tests.** A script that runs as many test programs at once as there are CPUs runs four times
   as many on a 16-CPU machine as on a 4-CPU one, and tests that assert wall-clock times then fail. Set the number, and give
   timing tests the machine to themselves.
@@ -340,6 +375,10 @@ needs the owner's decision and is recorded in the profile with what it gives up 
   change that names the test, why, and the issue that tracks the fix. A quarantine (a skip, an exclude) is a safeguard
   reduction and High wherever it lives. Re-running the same test again and again is not allowed.
 - Device tests keep their one automatic retry (`device-testing.md`), recorded the same way.
+- A failure in the weekly full run gets one re-run at most on the same revision (a re-run, or a dispatch on the same
+  commit; either counts as the one); a pass then is recorded in the tally as a flake and ends the merge block (core D2 ›
+  Four lanes; proposed in 0.1.33, owner question open). Any later same-revision pass does not end it: the block stays
+  until a fix or revert merges and an executed run passes on a head containing it.
 
 ## After the merge (core D5, since 0.1.23)
 - Whoever merges follows the default branch's push run for that merge to its end (`gh run watch` or a background
@@ -402,7 +441,11 @@ needs the owner's decision and is recorded in the profile with what it gives up 
   keep `pull_request_target` / `workflow_run` / secret-bearing jobs off a pool that runs PR code (D9).
 - Moving a class is a variable change, no commit, effective on the next run. There is no automatic overflow between pools
   (labels are a conjunction; GitHub has no failover): watch queue time per pool (`gh run list --json` / the Ubicloud dashboard)
-  and add runners or move a class when a pool waits.
+  and add runners or move a class when a pool waits. The weekly report (core D13) measures queue time per runner kind once
+  it is built; until then nothing does. **Light runners for `SMALL`** (owner decision 2026-12-14 in the session cited at
+  core D2 › Four lanes, "Light extra runners (Recommended)", offered as "Register 2 to 4 lightweight runner processes
+  labelled `small` on the existing boxes and point small jobs at them. No new hardware; builds keep their runners."); registering them and pointing
+  `RUNS_ON_SMALL__<login>` at them are the owner's (R8).
 - **`schedule` and `push` runs.** A `schedule` run is attributed to the user who last modified the cron schedule in the workflow
   file, so the integration lane follows that person's variables; a push to the default branch to whoever merged. If that
   person has no placement the run is all-skipped: green on GitHub, not a failure, not evidence (D2). Say in the profile whose
@@ -464,15 +507,19 @@ needs the owner's decision and is recorded in the profile with what it gives up 
   handoff between jobs is one job, or both jobs write and read the same run directory on the box (both placed on it).
 
 ## Lanes (profile defines them)
-- PR fast lane: selected checks, target < 10 min.
-- Integration batch: full suite on an **hourly scheduled run with a 4-hour gate, only when the default branch moved**,
-  covering the head within about 5 hours (item 7 of § Selection in the workflow); a push to the default branch runs the selected jobs only.
-  Attribute a failure by bisecting over the merges since the previous green scheduled run.
+- PR fast lane: the smoke tier of the selected checks (core D2 › Four lanes, since 0.1.33); its time budget is the
+  profile's (core D13).
+- Merge: the push carries its PR's result on an identical tree, or runs the same smoke-tier selection; no full-run gate.
+- Integration batch, the weekly full run: full suite on a **daily scheduled run with a 7-day gate, only when the default
+  branch moved**, covering the head within about 8 days (item 7 of § Selection in the workflow). Attribute a failure by
+  bisecting over the merges since the previous green covering run; until it passes again, merges are blocked (core D2;
+  enforced by no tool until the follow-up `merge.sh`, the merger's manual check meanwhile).
 - Scheduled: dependency advisories (time-dependent, so they must run on unchanged code), platform matrix, soak/fuzz.
 - Device tests (D10, `playbooks/device-testing.md`): PR fast lane runs the smoke subset on one simulator or emulator per
-  platform when D2 maps the change to the surface; the integration batch runs every target in the profile; release runs every
+  platform when D2 maps the change to the surface; the weekly full run runs every target in the profile; release runs every
   target plus manual oracles.
-- Release: every device target + packaging + manual oracles with recorded evidence.
+- Release: every job on the released revision, built from nothing, + every device target + packaging + manual oracles
+  with recorded evidence.
 - Manual with evidence: result pasted with date, revision, operator.
 
 ## Record

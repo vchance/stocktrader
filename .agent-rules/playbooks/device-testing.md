@@ -22,7 +22,7 @@ then the in-repo end-to-end suite on at least Chrome, a suite that already runs 
 - CI: a macOS job on the `MACOS` runner class (D9: `if: ${{ vars[format('RUNS_ON_MACOS__{0}', github.triggering_actor)] != '' && (<existing>) }}`
   and `runs-on: ${{ fromJSON(vars[format('RUNS_ON_MACOS__{0}', github.triggering_actor)] || '["unplaced"]') }}`; nobody has a Mac runner
   until an operator places the class, so the job is skipped and the row reads `unavailable: no macOS runner`), `timeout-minutes` set, derived data cached per Xcode version. Hosted macOS minutes cost about ten times Linux: run on PR only when D2 maps the change to
-  the iOS surface, full set on main and release.
+  the iOS surface, full set in the weekly full run (core D2) and at release.
 - No macOS runner available: run on the owner's Mac and record `manual (simulator, operator <owner|agent>, <date>, <sha7>,
   <device/OS>)` from a clean working tree at the PR head; the row carries the test command's exit code (D8).
 
@@ -38,7 +38,7 @@ then the in-repo end-to-end suite on at least Chrome, a suite that already runs 
   android-emulator-runner README grants the runner user access; check the machines an operator placed `MEDIUM` on once (`test -w /dev/kvm` after that
   step) before relying on it and record `unavailable: no KVM on runner (<class>, <operator>)` if absent. A pinned
   `reactivecircus/android-emulator-runner` action (by commit SHA, `playbooks/security.md`) wraps the above.
-- Lane: PR smoke on one emulator when D2 maps the change to the Android surface; full set on main and release.
+- Lane: PR smoke on one emulator when D2 maps the change to the Android surface; full set in the weekly full run (core D2) and at release.
 
 ## Evidence and anti-gaming (R5)
 - Each row of the PR evidence table names the target and the result: `passed (iPhone 17 / iOS 27, 42 tests)`, `failed`,

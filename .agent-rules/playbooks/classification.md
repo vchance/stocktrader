@@ -20,12 +20,14 @@ before editing and again whenever scope changes.
    architecture, security, performance, observability, compliance (D12: a regulated path of a bound standard; then fill
    the PR's `## Compliance` section and fix or record each possible deviation before review). Name them; the reviewer loads only those.
 4. **Checks that will serve as evidence.** From `PROFILE.md › Check selection`, list exactly which commands/jobs cover
-   the touched paths. If the mapping is uncertain, say so and escalate (full component suite). Mark everything else
+   the touched paths. If the mapping is uncertain, say so and escalate (every component it may reach, smoke tier on the PR; core D2). Mark everything else
    `n/a` up front so nobody later mistakes "not run" for "passed".
 5. **Escalation triggers hit?** shared code · toolchain/build · broad refactor · uncertain impact · release candidate ·
-   escaped regression. Any yes → full suite for the affected component(s); say which.
+   escaped regression. A release candidate goes to the release lane. Any other yes → every affected component is selected, smoke tier on the PR (core D2 › Four lanes, since
+   0.1.33); its full suite runs in the weekly full run and the release lane, or in a run dispatched on the branch when
+   wanted; say which.
    A change confined to `.github/**` is none of these since core 0.1.22 (D2): it selects no product job, and the
-   scheduled integration run first exercises it.
+   weekly full run first exercises it.
 6. **Owner-reserved?** Check `AGENTS.md › Owner decisions`. If the change touches one, stop and ask before coding.
 7. **Size (core R3, since 0.1.30).** One stage or wave of a plan per PR. A change that would span more is split into one
    PR per stage, each branched from the default branch after the one before it merged (no stack for reviewed work:

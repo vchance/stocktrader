@@ -1,6 +1,6 @@
-# Shared agent standard — core v0.1.32
+# Shared agent standard — core v0.1.33
 
-Policy id: `agent-rules/policy/core.md`  ·  Version: 0.1.32  ·  Digest: computed by scripts/pin.py
+Policy id: `agent-rules/policy/core.md`  ·  Version: 0.1.33  ·  Digest: computed by scripts/pin.py
 Applies to every repository whose `AGENTS.md` declares `policy: agent-rules/core@0.1.x`.
 The repository's `AGENTS.md` overlay and `PROFILE.md` add to this file. Composition rules are in §5.
 
@@ -76,10 +76,63 @@ authority.
   byte-equality and by reading pin.py's `note:` lines. Every file in the diff that pin.py does not manage, and every
   difference the dry run reports, gets the full review. A bug in pin.py itself is outside this check: it is caught when the
   pin.py change is reviewed in agent-rules.
-- **D2 Targeted validation.** PRs run the impact-selected checks in `PROFILE.md › Check selection`. Full-suite or
-  full-matrix runs happen only on the escalation triggers listed there (shared code, toolchain/build changes, broad
-  refactors, uncertain impact, release candidates, or a regression that exposed bad selection) and on the scheduled
-  integration lane below. **The CI workflow enforces
+- **D2 Targeted validation.** **Four lanes** (since 0.1.33; owner decisions 2026-12-14, asked one at a time with the
+  question tool in the session https://claude.ai/code/session_015eBYQyJwRgTDhvdsfJ4coY; questions, options as offered and
+  answers in `docs/2026-12-14-ci-owner-decisions.md`: how often the full suite runs, "Weekly + release" (offered as "One
+  full run a week when main moved. A missed break can sit up to a week."); what a normal PR runs, "Smoke only" (offered as
+  "Lint, build and a small smoke set on PRs; everything else weekly and at release. Very fast, with the least checked
+  before merge."); a failed full run, "Block at once"). **Proposals in force:** text in this release marked "proposed in
+  0.1.33, owner question open" (or as the recording session's reading) applies as written until the owner answers; it is
+  not owner authority and is never cited as such (R8), and the owner's answer replaces it in a later release. **PR lane:** a PR runs the impact-selected checks in `PROFILE.md › Check selection`, smoke tier only:
+  format and lint, the build of each selected component, and that component's smoke set, a short list of tests the
+  profile names for it. A smoke set holds at least one test that starts the component and one for each critical path the
+  profile marks for it, and the tests a PR adds or changes run before it merges, in CI or locally with the result
+  recorded (R5) (both proposed in 0.1.33, owner question open). The escalation triggers listed there (shared code,
+  toolchain/build changes, broad refactors, uncertain impact, or a regression that exposed bad selection) widen the
+  selection to every component they reach, still smoke tier (the recording session's reading of "Smoke only", owner
+  question open). A release candidate is not a smoke-tier trigger: it goes to the release lane. A High-tier PR (§3) that touches a component still runs
+  that component's full suite before it merges, in a run dispatched on its branch (`playbooks/lifecycle.md` › Verify; the
+  recording session's reading that "Smoke only" answered what a normal PR runs, owner question open). **Merge lane:** the push to the default branch carries its
+  PR's result on an identical tree, or else runs the smoke-tier selection for the pushed commits (below); it runs nothing
+  beyond the smoke tier and no full-run gate. **Weekly full run:** every job on the default branch's head about once a week, when
+  the branch moved: the integration lane below. **Release lane:** every job on the released revision, built from nothing
+  (§4). **Stated safeguard reduction (these rules govern GxP products):** the tests outside the smoke sets no longer run
+  before a change merges, nor at its merge. A defect only they would catch can sit on the default branch for up to about a
+  week (longer when scheduled runs are dropped, below), every merge of that week builds on it, and finding the cause means
+  bisecting a week of merges. What catches it: the weekly full run and the block below, then the release lane, since a
+  release needs a full run on the released revision (§4). A repository may run more on a PR, or run a job more often
+  (daily, after merge), when its profile says so; that adds checks and needs no owner decision (the recording session's
+  reading: the chosen option says "everything else weekly and at release", owner question open). A repository keeps its
+  existing lanes (which run more, not less) until its pinned `merge.sh` enforces the block below (the follow-up, stage 2);
+  then, in one CI PR, it moves to smoke-tier PRs and the weekly run together and fills in its smoke sets and `Budgets`
+  (D13), never one without the other and never before that `merge.sh` (proposed in 0.1.33, owner question open).
+  **A failed weekly run blocks merges** ("Block at once", offered as "The merge gate refuses other merges as soon as the
+  full run fails. Strictest; one flaky test stops the whole repo until someone looks."). The block holds from the moment the
+  latest full run on the default branch that executed its jobs (a scheduled or dispatched run, not a skip run) ends in
+  anything but success: failed, timed out, a startup failure or any other conclusion, and a canceled run in which a job
+  failed or timed out (a canceled run with no such job is passed over). It ends when a later executed run passes on a head
+  that contains a commit merged after the failed run's head. A pass on the failed run's own revision (a re-run, or a
+  dispatch on the same commit) is the flake rule's single re-run: it ends the block once and is recorded as a flake
+  (Flakes, below); a second same-revision pass does not. While it holds, only a PR that fixes the failure or reverts the
+  merge that caused it merges, naming the failed run in its body, and an emergency (§3) still merges, with a PR comment
+  naming the block. **Owner lift:** the owner may lift a block, or a state that cannot be read, for one PR by a line
+  `- Owner lift: <link>` in its body, the link going to where the owner said so (R8); the reviewer verifies the link, and
+  the merge posts the line as a PR comment (stated to the owner in question 10 of
+  `docs/2026-12-14-ci-owner-decisions.md`; its form is proposed in 0.1.33). No one else lifts the block (the
+  block's exact start, its exemptions, its end and the flake handling are proposed in 0.1.33, owner question open; an
+  exemption for the fix PR was part of a different option, "Issue, then block (Recommended)", which the owner did not
+  choose, and the chosen option's "one flaky test stops the whole repo until someone looks" is read here as allowing the
+  one re-run of the flake rule). **Not enforced by any
+  tool yet:** neither `merge.sh` nor any check reads the weekly run in 0.1.33. The block is built in a follow-up from the
+  sketch `docs/2026-12-14-ci-lanes-sketch.md`, after the security and technical-design reviews pass it (§4); until then
+  the merging agent reads the latest executed full run before each merge and refuses to merge while the block holds, with
+  the same exemptions (a fix or revert PR naming the failed run, an owner lift, an emergency) (proposed in 0.1.33, owner
+  question open), and nothing mechanical stops a merge that skips that step. **The state cannot be read** when the run list
+  cannot be fetched, or when no executed run started within the last 9 days and none ran on the current head (a run whose
+  jobs were all skipped for lack of placement, D9, or a skip run is not executed); the merge is then refused with a message
+  naming the cause and any placement-skipped runs it passed over, except an owner lift or an emergency, which proceeds with a
+  PR comment saying so (fail closed; proposed in 0.1.33, owner question open).
+  **Selection:** which components a PR or push checks follows `PROFILE.md › Check selection`. **The CI workflow enforces
   the selection, not the agent's judgment** (since 0.1.17): a first `changes` job maps the PR's changed paths (against the
   merge base) to the components in `Check selection`, and each product job runs only when one of its components changed
   or an escalation trigger fired (the scripts the workflow calls from outside `.github/**`, lockfiles, toolchain files,
@@ -121,24 +174,27 @@ authority.
   caught by the flake rule below and the integration lane, not by the merge's own run. Tree identity covers repository
   content only (not secrets, `vars`, time, external services, base or runner images): those are the lane's. A carried run
   is bound to the merged PR's final head commit, completed within 7 days, never comes from a PR that changes
-  anything under `.github/**`, and is never release evidence (§4). **The integration lane is a
-  scheduled full run that covers the branch head within about 4 to 5 hours, only when the default branch moved** (owner decision 2026-11-04): it
+  anything under `.github/**`, and is never release evidence (§4). **The integration lane is the weekly full run: a
+  scheduled full run that covers the branch head within about a week, only when the default branch moved** (since 0.1.33,
+  "Weekly + release" above; it replaces the covering run within about 4 to 5 hours of the owner decision of 2026-11-04): it
   runs every job on the branch head, unless the latest scheduled run that executed its jobs already covered that head:
   then it runs nothing and passes if that run succeeded, carries its failure if it failed, and runs every job if it was
   canceled, timed out or cannot be read. A skip run is never release evidence. Release refs, `workflow_dispatch` and
   `merge_group` run every job; release refs are the release lane. **The lane keeps its cadence when scheduled runs are dropped** (since 0.1.23): GitHub delays and drops
-  scheduled runs, so a lane on such a provider states in the profile how a head stays covered; the default form is an
-  hourly scheduled run whose `changes` job runs every job when the branch head is uncovered, unless the latest covering run
-  succeeded and started less than 4 hours earlier (a failed, canceled or timed-out covering run never delays it), so a head is covered within about 5 hours of its push however many
-  scheduled runs are dropped; the staleness check is then the alarm that this did not work. **Every job selects, lanes and
+  scheduled runs, so a lane on such a provider states in the profile how a head stays covered; the default form (since
+  0.1.33, the recording session's form, as 0.1.23's hourly one was) is a daily scheduled run whose `changes` job runs every
+  job when the branch head is uncovered, unless the latest covering run succeeded and started less than 7 days earlier (a
+  failed, canceled or timed-out covering run never delays it, so while a failure blocks merges each fix that merges is run
+  within about a day), so a head is covered within about 8 days of its push however many scheduled runs are dropped; the
+  staleness check is then the alarm that this did not work. **Every job selects, lanes and
   every-PR checks included** (since 0.1.26; owner decisions 2026-11-11 in the agent-rules Claude Code session
   https://claude.ai/code/session_01MNGBU5eGYC7BpmoJ8AMkYm: a lane build on a policy-only merge is a violation, answered
   "Violation, core 0.1.25" when 0.1.25 was the next release; a job that ran on every PR, policy-only ones included, answered
   "Skip on policy-only"). A PR or push whose changed files all lie in the two sets above (the agent-policy files and
   `.github/**`) runs no job but `policy-drift`, `pr-evidence`, `changes` and `ci-result`, in every workflow. A job that ran
   outside the selection (a repository-wide check on every PR, an audit on push) lists `changes` in its `needs:` and runs on
-  its output. **A lane that a push can start** (a merge-time gate such as "a full run when the last one is more than 4 hours
-  old", a push-triggered audit or device run) first applies the same `changes` logic to the pushed range and runs nothing for
+  its output. **A lane that a push can start** (a push-started full run when the last one is more than 7 days old, a
+  push-triggered audit or device run; since 0.1.33 the merge lane itself runs no full-run gate) first applies the same `changes` logic to the pushed range and runs nothing for
   a policy-only push: its result passes as `lane: policy-only push <before>..<after>` (R5: not evidence), and the next
   scheduled run, dispatched run or product push covers the head (a repository whose only lane is push-started accepts that
   head staying uncovered until then, the `.github/**` reduction above; its staleness check ignores policy-only commits). Such a push-started lane is an allowed form of the
@@ -146,17 +202,22 @@ authority.
   runs for them by the profile mapping above, with its trace; schedule, `workflow_dispatch`, release-ref and `merge_group`
   runs keep their rules. At every re-pin `pin.py` lists each job a pull request or a branch push can start outside the
   `changes` gate, and the re-pin PR gates it. A selection miss shows up within about
-  one lane cycle; a failure there in a job the PRs since the last covering run did not run is the
-  "regression that exposed bad selection" trigger: bisect over those merges, and the fix widens the mapping. A
-  checks-gated deploy on merge sees only the push run's selected jobs, so a miss can reach production before the
-  scheduled run catches it; a repository that deploys records in its profile, as an owner decision, whether it accepts
-  that, gates the deploy on the covering run, or deploys only when the owner says so (no automatic deploy). The mapping lives in one place under
+  one lane cycle; a failure there in a smoke-tier job the PRs since the last covering run did not select is the
+  "regression that exposed bad selection" trigger: bisect over those merges, and the fix widens the mapping. A failure in
+  a test outside the smoke sets (since 0.1.33, most of them) is bisected the same way and fixed; it is not a selection
+  miss. A checks-gated deploy on merge sees only the push run's selected jobs, so a miss can reach production before the
+  scheduled run catches it (since 0.1.33, a defect in anything outside the smoke sets, for up to about a week); a
+  repository that deploys records in its profile, as an owner decision, whether it accepts
+  that, gates the deploy on the covering run, or deploys only when the owner says so (no automatic deploy); a profile that
+  recorded "accept" under the hourly lane asks the owner again at its first CI change after it pins 0.1.33 (proposed in
+  0.1.33, owner question open). The mapping lives in one place under
   `.github/**` (the workflow or a script beside it, so every edit to it is High by R9) and matches the profile table;
   narrowing it is a safeguard reduction. **Flakes** (since 0.1.23, every check; formerly device tests only): a check that
   fails and then passes on a re-run of the same revision is still a failure the first time (R5) and is recorded in the PR's
   evidence as `flake: <test>, failed in <run>, passed in <run>`; the profile names one place per repository where flakes
   are tallied (an issue or a file), and a test that flakes again within the profile's window (default 14 days) is fixed or
-  quarantined by a stated profile change, never re-run indefinitely. Details:
+  quarantined by a stated profile change, never re-run indefinitely. A flake in the weekly full run is recorded in the
+  tally, and its one passing re-run ends the block (above; proposed in 0.1.33). Details:
   `playbooks/testing-and-ci.md › Selection in the workflow` and `› Flakes`.
 - **D3 Visual changes get a UX review** (`playbooks/ux-review.md`) with rendered evidence at the sizes/themes the profile
   lists.
@@ -309,7 +370,49 @@ authority.
   (`--ephemeral`, one job per registration) or re-imaged between jobs where the box allows it, sits in a runner group restricted
   to selected private repositories with "Allow public repositories" off (a personal account has no runner groups, so there
   they are registered on private repositories only), and never runs `pull_request_target`, `workflow_run` or other
-  secret-bearing jobs that a pool also running pull-request code could reach; the profile names the pool and these settings. A
+  secret-bearing jobs that a pool also running pull-request code could reach; the profile names the pool and these settings.
+  **Warm builds, per repository** (since 0.1.33; owner decisions 2026-12-14 in the session cited at D2 › Four lanes, recorded
+  in `docs/2026-12-14-ci-owner-decisions.md`: "Yes, per repo (Recommended)", offered as "Allowed for private repos where the
+  cold build is slow, after listing who can push to each. Weekly and release runs build from scratch, so a poisoned or
+  stale cache cannot reach a release."; and, asked in review where weekly and release builds run for such a repository
+  because a fresh build folder on the same warm runner does not help, "Ubicloud (Recommended)", offered as "Weekly and
+  release runs go to Ubicloud, which gives a fresh machine each time. Costs money, but only about weekly and at releases;
+  PR jobs stay warm on your runners."): a private repository whose cold build is slow (more than 5 minutes: proposed in
+  0.1.33, owner question open) may run its PR and default-branch jobs on a self-hosted runner that is neither ephemeral nor
+  re-imaged and keep a build directory there between jobs, under D11's `$CI_LOCAL_CACHE/<org>/<repo>/` (one directory per
+  runner and the default branch's apart from every other ref's: proposed in 0.1.33), when all of these hold:
+  - its `CI runners` row records the runner, who and what can push to every repository that runner serves (people, apps,
+    deploy keys) and the date of that list;
+  - **its weekly full run and release lane run on Ubicloud**, a fresh machine for every job, never on that runner nor on
+    any other persistent runner: their jobs name a class that the lane's operator (D9 › `schedule` and `push`; the person
+    who tags or dispatches a release) places on Ubicloud, the row names that class and placement, and the first run of
+    each lane is checked to have run on Ubicloud (`gh run view <id> --json jobs`, the runner names) (how the lanes reach
+    Ubicloud is proposed in 0.1.33, owner question open);
+  - no deploy and no published artifact (a release asset, an image, a package) comes from a job on that runner; they come
+    only from the release lane on Ubicloud (proposed in 0.1.33 by the reviewer of PR #53, owner question open);
+  - every repository that runner serves has Actions › "Run workflows from fork pull requests" off (an owner setting, R8),
+    so no fork's code reaches it.
+  Never for a public repository. **Stated safeguard reduction:** on that runner the ephemeral or re-imaged requirement
+  above is waived for PR and default-branch jobs, and the reduction covers **the runner's whole persistent state**, not only
+  the build directory: tools, toolchains, settings, home directory, caches, container images and anything else a job can
+  write that outlives it. Code one job runs can change what later PR and default-branch jobs on that runner build and test
+  with, and every writer of every repository the runner serves has that reach; separate directories stop accidents, not
+  intent. What catches it: the weekly full run and the release lane on fresh Ubicloud machines, so nothing left on the warm
+  runner reaches a weekly result, a release or a deploy; and the list of writers is reviewed when the row changes.
+  **Evidence of those Ubicloud runs (D11):** a Ubicloud runner cannot reach the owner's artifact store, so the weekly and
+  release jobs of such a repository write no artifact there (the D11 write step fails loudly by design). Until the owner
+  answers, their evidence is the run's URL, revision, conclusion and the log lines that summarize the tests, copied at
+  release into the release notes or the release PR so it does not depend on GitHub's log retention, and release assets go
+  to GitHub Releases, which D11 allows (proposed in 0.1.33, owner question open: where any further files from those runs,
+  test reports or packaging artifacts, are kept). **While Ubicloud is unavailable** (owner decision 2026-12-14, question 10
+  of the record above, "Drop warm builds (Recommended)", offered as "While Ubicloud is unavailable, that repo stops warm
+  builds: the runner is wiped and every job runs on wiped or one-job runners, as before. Slower builds, no new risk. No
+  safeguard given up."): the repository stops warm builds; the runner is wiped and every job, weekly and release included,
+  runs on wiped or one-job runners under the requirement above, with no safeguard given up. The operator records the stop
+  and, later, the restart with their dates in the `CI runners` row, and warm builds restart from a cold build only once
+  Ubicloud runs again (the recording and the restart are proposed in 0.1.33). Whether each repository needs the owner's own answer before it
+  adopts warm builds, or the decisions above cover any repository that meets their conditions, is an owner question open
+  since 0.1.33; until it is answered, a repository asks the owner and links the answer in the row. A
   label a runner pool does not provide queues forever and never fails: a variable is set only where runners with those labels
   are registered, and an operator who decommissions runners unsets their variables first (their jobs are then skipped).
   Where artifacts and caches may live is D11. Facts that still hold: GitHub reports Ubicloud and self-hosted runners as
@@ -338,7 +441,7 @@ authority.
   run without its credentials is `unavailable`, never `passed` (R5). The profile's `## Device testing` table lists each mobile surface, its test runner, the simulator or emulator
   targets (device model, OS version) for the PR smoke subset and for the full run, and where it runs. Lanes, when impact
   selection (D2) maps the change to the surface (otherwise `n/a: not selected (D2)`): PR fast lane = the smoke subset on one
-  simulator or emulator per platform; integration (main) = every target in the table; release = every target plus the manual
+  simulator or emulator per platform; weekly full run (D2, since 0.1.33) = every target in the table; release = every target plus the manual
   oracles. iOS Simulator runs need macOS: in CI on the `MACOS` runner class (D9), or by hand on the owner's Mac, recorded as `manual (simulator, operator <owner|agent>, <date>, <sha7>, <device/OS>)`.
   The Android Emulator in CI needs KVM on the runner (GitHub-hosted Ubuntu has it; confirm it on the machines an operator
   placed the `MEDIUM` class on before relying on it, else the row reads `unavailable: no KVM on runner (<class>, <operator>)`). A failing device test is a failure (R5); one
@@ -429,6 +532,27 @@ authority.
   in exchange for fewer compliance rounds. None of this shortens the block list above. PRs that touch no regulated surface write `- Surfaces: none` and need no compliance row. `pr-evidence`
   checks only that the section and row exist when compliance is marked; whether it should have been marked is the reviewer's
   classification check (R2).
+- **D13 Time budgets and a weekly report** (since 0.1.33; owner decision 2026-12-14 in the session cited at D2 › Four
+  lanes, "Yes, shared rule (Recommended)", offered as "Add the budgets to the shared agent rules (a repo may override with a
+  reason) and build the weekly report script. This is what stops CI time creeping back.", for the proposal in the question:
+  "a PR run within 8 minutes typically and 15 at worst (slowest 10%), small jobs queued at most 1 minute, with a weekly
+  read-only report per repo. A repo over budget for two weeks gets a fix PR or a written reason. It would not block
+  merges."). A repository with CI keeps numeric budgets, one per lane, in `PROFILE.md › Budgets`, filled in in the CI PR
+  that moves it to smoke-tier PRs (D2 › Four lanes: once its `merge.sh` enforces the block) (proposed in 0.1.33). Defaults: PR lane p50 ≤ 8 and p90 ≤ 15 minutes from push to `ci-result` (the
+  question's numbers; "typically" read as the median); `SMALL` queue wait ≤ 1 minute (the question's), measured at p90
+  (the recording session's reading); a PR or push that selects no product job ≤ 2 minutes and a carried push run ≤ 2
+  minutes (proposed in 0.1.33, owner question open); the weekly full run and the release lane, no time budget unless the
+  profile adds one (they finish within their timeouts) (proposed in 0.1.33). A repository sets other numbers in that section with a one-line reason and needs no `overrides: D13` block for that
+  (the recording session's reading of "may override with a reason"); dropping the budgets altogether is an override
+  (proposed in 0.1.33). A
+  weekly report compares each repository with its budgets. **A budget is a review trigger, never a merge gate:** a
+  repository over a budget in two weekly reports running opens a fix PR or adds a dated line under `Budgets` naming the
+  cause (the question's rule), and one over budget in four running is raised to the owner (proposed in 0.1.33, owner
+  question open). **Not built
+  yet:** the report is `scripts/ci-metrics.py`, a follow-up built from the sketch `docs/2026-12-14-ci-lanes-sketch.md`
+  after its reviews pass (§4). Until it exists no tool measures or checks a budget, `check.py` does not read the section,
+  and a repository measures by hand (`gh run list`, `gh run view --json jobs`) when it fills the section in. **Not
+  enforced yet**, like the D2 block: nothing in 0.1.33 reads a budget.
 
 ## 3. Risk tiers (summary; full table in `playbooks/classification.md`)
 | Tier | Examples | Review | Checks | Merge |
